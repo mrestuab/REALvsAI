@@ -1,0 +1,38 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.ipynb_checkpoints/
+
+# Virtual Environment
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Data & Models (Do not push heavy weights or raw gigabyte datasets to Git)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/processed/train/real/*
+!data/processed/train/real/.gitkeep
+data/processed/train/ai/*
+!data/processed/train/ai/.gitkeep
+data/processed/val/real/*
+!data/processed/val/real/.gitkeep
+data/processed/val/ai/*
+!data/processed/val/ai/.gitkeep
+
+# Checkpoint model weights
+models/checkpoints/*
+!models/checkpoints/.gitkeep
+*.pt
+*.pth
+*.safetensors
+*.onnx
+
+# OS files
+.DS_Store
+Thumbs.db
