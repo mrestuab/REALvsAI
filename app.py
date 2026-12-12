@@ -1,4 +1,5 @@
 import os
+import io
 from pathlib import Path
 import streamlit as st
 import torch
@@ -7,7 +8,7 @@ import pandas as pd
 import cv2
 import matplotlib.pyplot as plt
 import seaborn as sns
-from PIL import Image
+from PIL import Image, ImageChops, ImageEnhance, ExifTags
 import joblib
 from transformers import AutoProcessor, CLIPVisionModelWithProjection
 
@@ -127,6 +128,46 @@ def compute_visual_metrics(img_pil):
         "fft_high_freq": round(fft_high_freq, 2)
     }
 
+# --- FUNGSI FORENSIK EDITAN (ELA, PATCH NOISE MAP, & EXIF) ---
+def compute_ela_and_noise_map(img_pil, quality=90):
+    buf = io.BytesIO()
+    img_rgb = img_pil.convert("RGB")
+    img_rgb.save(buf, "JPEG", quality=quality)
+    buf.seek(0)
+    recompressed = Image.open(buf).convert("RGB")
+    
+    diff = ImageChops.difference(img_rgb, recompressed)
+    extrema = diff.getextrema()
+    max_diff = max([ex[1] for ex in extrema]) or 1
+    scale = 255.0 / max_diff
+    ela_img = ImageEnhance.Brightness(diff).enhance(scale)
+    
+    # Peta konsistensi noise lokal (grid 16x16)
+    gray = np.array(img_rgb.convert("L"), dtype=np.float32)
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    residual = np.abs(gray - blurred)
+    h, w = residual.shape
+    gh, gw = max(1, h // 16), max(1, w // 16)
+    noise_grid = np.zeros((16, 16), dtype=np.float32)
+    for r in range(16):
+        for c in range(16):
+            patch = residual[r*gh:(r+1)*gh, c*gw:(c+1)*gw]
+            if patch.size > 0:
+                noise_grid[r, c] = np.var(patch)
+    return ela_img, noise_grid
+
+def extract_exif_metadata(raw_img):
+    exif_dict = {}
+    try:
+        raw_exif = raw_img.getexif()
+        if raw_exif:
+            for tag_id, value in raw_exif.items():
+                tag = ExifTags.TAGS.get(tag_id, str(tag_id))
+                exif_dict[tag] = str(value)
+    except Exception:
+        pass
+    return exif_dict
+
 # --- FUNGSI PREDIKSI GAMBAR ---
 def predict_image(img_pil):
     # Ekstrak Deep Visual Embeddings
@@ -172,27 +213,21 @@ with st.sidebar:
 st.markdown('<div class="main-title">🛡️ AI vs Real Image Forensic Detector</div>', unsafe_allow_html=True)
 st.markdown('<div class="sub-title">Sistem Verifikasi Otentisitas Citra Digital Secara Real-Time</div>', unsafe_allow_html=True)
 
-tab1, tab2, tab3 = st.tabs(["📷 Live Detection (Sidang Demo)", "📊 Hasil EDA & Visualisasi (14.000 Data)", "ℹ️ Metodologi & Perbandingan Eksperimen"])
+tab1, tab2, tab3 = st.tabs([
+    "📁 Deteksi Gambar (Upload)",
+    "📊 Hasil EDA & Visualisasi (14.000 Data)",
+    "ℹ️ Metodologi & Perbandingan Eksperimen"
+])
 
 with tab1:
     st.subheader("Uji Citra Secara Langsung")
     
-    input_source = st.radio(
-        "Pilih Sumber Input:",
-        ["📸 Jepret Kamera Langsung (Webcam Laptop/HP)", "📁 Upload File Gambar (JPG / PNG / WebP)"],
-        horizontal=True
-    )
-    
     image_to_process = None
-    
-    if "Jepret Kamera" in input_source:
-        captured_file = st.camera_input("Arahkan kamera ke objek, wajah, atau ruangan, lalu ambil foto:")
-        if captured_file is not None:
-            image_to_process = Image.open(captured_file).convert("RGB")
-    else:
-        uploaded_file = st.file_uploader("Unggah gambar yang ingin diuji:", type=["jpg", "jpeg", "png", "webp"])
-        if uploaded_file is not None:
-            image_to_process = Image.open(uploaded_file).convert("RGB")
+    raw_uploaded_img = None
+    uploaded_file = st.file_uploader("Unggah gambar yang ingin diuji (JPG / JPEG / PNG / WebP):", type=["jpg", "jpeg", "png", "webp"])
+    if uploaded_file is not None:
+        raw_uploaded_img = Image.open(uploaded_file)
+        image_to_process = raw_uploaded_img.convert("RGB")
             
     if image_to_process is not None:
         col_img, col_res = st.columns([1, 1], gap="large")
@@ -252,6 +287,41 @@ with tab1:
         m5.metric("Ketajaman Tepi", f"{metrics['laplacian_var']}")
         m6.metric("Frekuensi Tinggi (FFT)", f"{metrics['fft_high_freq']}")
         st.caption("💡 Parameter di atas diekstrak secara real-time dari citra yang sedang diuji untuk mendukung analisis forensik visual.")
+
+        # --- PEMERIKSAAN JEJAK EDITAN / AI INPAINTING (LANGSUNG DI TAB 1) ---
+        st.divider()
+        st.subheader("🔍 Analisis Jejak Editan / AI Inpainting (ELA, Peta Noise, & EXIF)")
+        st.caption("Pemeriksaan forensik lokal untuk mendeteksi indikasi manipulasi sebagian (seperti penghapusan objek oleh Gemini/editor).")
+
+        ela_img, noise_grid = compute_ela_and_noise_map(image_to_process)
+        exif_data = extract_exif_metadata(raw_uploaded_img)
+
+        c_ela, c_noise = st.columns(2, gap="large")
+        with c_ela:
+            st.markdown("#### 1. Error Level Analysis (ELA)")
+            st.image(ela_img, caption="Peta Selisih Kompresi JPEG (Area terang kontras dapat mengindikasikan perbedaan kompresi/editan)", use_container_width=True)
+
+        with c_noise:
+            st.markdown("#### 2. Peta Anomali Noise Lokal (16×16 Grid)")
+            fig_n, ax_n = plt.subplots(figsize=(6, 5))
+            sns.heatmap(noise_grid, cmap="inferno", ax=ax_n, cbar_kws={"label": "Varians Noise Lokal"})
+            ax_n.set_title("Sebaran Konsistensi Noise Sensor", fontweight="bold")
+            ax_n.axis("off")
+            st.pyplot(fig_n)
+            st.caption("Area hasil AI Inpainting/penghapusan objek sering memiliki pola noise lebih halus/berbeda dibanding area asli di sekitarnya.")
+
+        st.markdown("#### 3. Pemeriksaan Metadata EXIF Kamera")
+        if exif_data:
+            has_camera_info = any(k in exif_data for k in ["Make", "Model", "LensModel", "ISOSpeedRatings"])
+            if has_camera_info:
+                st.success("✅ Metadata kamera fisik terdeteksi (indikasi kuat berasal dari perangkat kamera).")
+            else:
+                st.warning("⚠️ Metadata EXIF ditemukan, tetapi informasi merek/lensa kamera tidak lengkap (kemungkinan sudah melewati aplikasi editor/kompresi).")
+            with st.expander("Lihat Detail Tag EXIF"):
+                df_exif = pd.DataFrame(list(exif_data.items()), columns=["Tag EXIF", "Nilai"])
+                st.dataframe(df_exif, use_container_width=True)
+        else:
+            st.warning("⚠️ Tidak ada metadata EXIF kamera (umum terjadi pada gambar hasil AI, unduhan media sosial/WhatsApp, atau hasil editan).")
 
 with tab2:
     st.subheader("📊 Exploratory Data Analysis (EDA) — 14.000 Citra Seimbang")
